@@ -564,12 +564,10 @@ impl<FS: FileSystem> Parser<FS> {
     }
 }
 
-// Only one value exists per parse, so the size difference does not matter.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum ParsedStore {
-    Desktop(RevisionStore),
-    FssHttpB(crate::onestore::fsshttpb::PackagingStore),
+    Desktop(Box<RevisionStore>),
+    FssHttpB(Box<crate::onestore::fsshttpb::PackagingStore>),
 }
 
 impl ParsedStore {
@@ -589,8 +587,8 @@ impl ParsedStore {
 
     fn as_onestore(&self) -> &dyn OneStore {
         match self {
-            ParsedStore::Desktop(store) => store,
-            ParsedStore::FssHttpB(store) => store,
+            ParsedStore::Desktop(store) => store.as_ref(),
+            ParsedStore::FssHttpB(store) => store.as_ref(),
         }
     }
 }
@@ -623,24 +621,24 @@ fn parse_store_auto(
             let packaging = OneStorePackaging::parse(&mut reader)?;
             let store = parse_store(&packaging)?;
 
-            Ok(ParsedStore::FssHttpB(store))
+            Ok(ParsedStore::FssHttpB(Box::new(store)))
         }
         Some(StoreFormat::Desktop) => {
             let mut reader = new_reader();
             let store = RevisionStore::parse(&mut reader, encryption)?;
-            Ok(ParsedStore::Desktop(store))
+            Ok(ParsedStore::Desktop(Box::new(store)))
         }
         None => {
             let fss_err = match OneStorePackaging::parse(&mut new_reader())
                 .and_then(|packaging| parse_store(&packaging))
             {
-                Ok(store) => return Ok(ParsedStore::FssHttpB(store)),
+                Ok(store) => return Ok(ParsedStore::FssHttpB(Box::new(store))),
                 Err(err) => err,
             };
 
             let mut reader = new_reader();
             match RevisionStore::parse(&mut reader, encryption) {
-                Ok(store) => Ok(ParsedStore::Desktop(store)),
+                Ok(store) => Ok(ParsedStore::Desktop(Box::new(store))),
                 Err(_) => Err(fss_err),
             }
         }
