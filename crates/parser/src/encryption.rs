@@ -57,7 +57,8 @@ pub struct PasswordRequest<'a> {
 /// Supplies passwords for password-protected sections.
 ///
 /// The parser calls [`PasswordProvider::password`] only when it finds a
-/// password-protected section. If the returned password is incorrect, the
+/// password-protected section. In a notebook, it first tries the passwords that
+/// unlocked earlier sections. If the returned password is incorrect, the
 /// parser calls it again with [`PasswordRequest::attempt`] incremented, so an
 /// interactive caller can prompt again. Returning `None` gives up: the section
 /// then fails with [`PasswordRequired`](crate::errors::ErrorKind::PasswordRequired)

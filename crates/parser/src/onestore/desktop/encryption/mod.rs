@@ -16,13 +16,30 @@ pub(crate) mod encryption_data;
 pub(crate) mod file_data;
 pub(crate) mod object_key;
 
-use crate::encryption::{PasswordProvider, PasswordRequest};
+use crate::encryption::{Password, PasswordProvider, PasswordRequest};
 use crate::errors::{ErrorKind, Result};
 use crate::onestore::desktop::file_node::FileNodeData;
 use bytes::Bytes;
 use encryption_data::{AgileEncryptionInfo, EncryptionData};
 use object_key::ObjectKey;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+
+/// The passwords that unlocked a section so far, shared by the sections of a
+/// notebook.
+#[derive(Clone, Default)]
+pub(crate) struct KnownPasswords(Rc<RefCell<Vec<Password>>>);
+
+impl KnownPasswords {
+    fn to_vec(&self) -> Vec<Password> {
+        self.0.borrow().clone()
+    }
+
+    fn add(&self, password: Password) {
+        self.0.borrow_mut().push(password);
+    }
+}
 
 /// Encryption state while the file node lists of a section are parsed.
 ///
@@ -33,6 +50,8 @@ pub(crate) struct EncryptionState {
     provider: Option<Arc<dyn PasswordProvider>>,
     file: String,
 
+    /// Passwords to try before asking the provider.
+    known_passwords: KnownPasswords,
     /// The key of the section and the `EncryptionInfo` it was unlocked from.
     /// A section stores one copy of the same `EncryptionInfo` per revision, and
     /// deriving a key is deliberately slow.
@@ -48,9 +67,16 @@ pub(crate) struct EncryptionState {
 
 impl EncryptionState {
     /// `file` is passed to the password provider and used in errors.
-    pub(crate) fn new(provider: Option<Arc<dyn PasswordProvider>>, file: String) -> Self {
+    /// `known_passwords` are tried before the provider is asked; a password
+    /// that unlocks the section is added to them.
+    pub(crate) fn new(
+        provider: Option<Arc<dyn PasswordProvider>>,
+        known_passwords: KnownPasswords,
+        file: String,
+    ) -> Self {
         Self {
             provider,
+            known_passwords,
             file,
             ..Default::default()
         }
@@ -164,6 +190,13 @@ impl EncryptionState {
     }
 
     fn derive_key(&self, info: &AgileEncryptionInfo) -> Result<ObjectKey> {
+        let known_passwords = self.known_passwords.to_vec();
+        for password in &known_passwords {
+            if let Some(key) = ObjectKey::derive(info, password)? {
+                return Ok(key);
+            }
+        }
+
         let mut attempt = 0;
         loop {
             let request = PasswordRequest {
@@ -180,8 +213,15 @@ impl EncryptionState {
                 .into());
             };
 
-            if let Some(key) = ObjectKey::derive(info, &password)? {
-                return Ok(key);
+            // Known passwords were already tried.
+            let is_known = known_passwords
+                .iter()
+                .any(|known| known.as_str() == password.as_str());
+            if !is_known {
+                if let Some(key) = ObjectKey::derive(info, &password)? {
+                    self.known_passwords.add(password);
+                    return Ok(key);
+                }
             }
             attempt = attempt.saturating_add(1);
         }
@@ -197,9 +237,9 @@ impl EncryptionState {
 /// It uses a low spin count to keep the tests fast; OneNote uses 100000.
 #[cfg(test)]
 pub(crate) mod test_data {
-    use super::EncryptionState;
     use super::encryption_data::{AgileEncryptionInfo, EncryptionData};
     use super::object_key::ObjectKey;
+    use super::{EncryptionState, KnownPasswords};
     use crate::encryption::{FixedPassword, Password};
     use crate::onestore::desktop::file_node::FileNodeData;
     use crate::onestore::desktop::file_node::revision_manifest::RevisionManifestStart6FND;
@@ -289,6 +329,7 @@ pub(crate) mod test_data {
     pub(crate) fn encrypted_revision() -> EncryptionState {
         let mut state = EncryptionState::new(
             Some(Arc::new(FixedPassword(Password::new(PASSWORD)))),
+            KnownPasswords::default(),
             "Section.one".to_owned(),
         );
         state.update(&revision_start(0x0002)).unwrap();
@@ -337,9 +378,9 @@ pub(crate) mod test_data {
 
 #[cfg(test)]
 mod tests {
-    use super::EncryptionState;
     use super::encryption_data::EncryptionData;
     use super::test_data::{self, encryption_key, revision_start};
+    use super::{EncryptionState, KnownPasswords};
     use crate::encryption::{FixedPassword, Password, PasswordRequest};
     use crate::errors::ErrorKind;
     use crate::onestore::desktop::file_node::FileNodeData;
@@ -359,6 +400,7 @@ mod tests {
     fn state_with_password(password: &str) -> EncryptionState {
         EncryptionState::new(
             Some(Arc::new(FixedPassword(Password::new(password)))),
+            KnownPasswords::default(),
             "Section.one".to_owned(),
         )
     }
@@ -457,7 +499,8 @@ mod tests {
 
     #[test]
     fn requires_password_without_provider() {
-        let mut state = EncryptionState::new(None, "Section.one".to_owned());
+        let mut state =
+            EncryptionState::new(None, KnownPasswords::default(), "Section.one".to_owned());
         state.update(&revision_start(0x0002)).unwrap();
 
         let err = state.update(&encryption_key()).unwrap_err();
@@ -497,7 +540,11 @@ mod tests {
                 }))
             }
         };
-        let mut state = EncryptionState::new(Some(Arc::new(provider)), "Section.one".to_owned());
+        let mut state = EncryptionState::new(
+            Some(Arc::new(provider)),
+            KnownPasswords::default(),
+            "Section.one".to_owned(),
+        );
         state.update(&revision_start(0x0002)).unwrap();
 
         state.update(&encryption_key()).unwrap();
@@ -506,6 +553,45 @@ mod tests {
             *requests.lock().unwrap(),
             [("Section.one".to_owned(), 0), ("Section.one".to_owned(), 1)]
         );
+    }
+
+    #[test]
+    fn tries_known_passwords_before_asking() {
+        let known_passwords = KnownPasswords::default();
+        known_passwords.add(Password::new("other"));
+        known_passwords.add(Password::new(test_data::PASSWORD));
+        let mut state = EncryptionState::new(None, known_passwords, "Section.one".to_owned());
+        state.update(&revision_start(0x0002)).unwrap();
+
+        state.update(&encryption_key()).unwrap();
+
+        assert!(state.revision_key().unwrap().is_some());
+    }
+
+    #[test]
+    fn remembers_only_passwords_that_unlocked_the_section() {
+        let known_passwords = KnownPasswords::default();
+        let provider = |request: &PasswordRequest<'_>| {
+            Some(Password::new(match request.attempt {
+                0 => "wrong",
+                _ => test_data::PASSWORD,
+            }))
+        };
+        let mut state = EncryptionState::new(
+            Some(Arc::new(provider)),
+            known_passwords.clone(),
+            "Section.one".to_owned(),
+        );
+        state.update(&revision_start(0x0002)).unwrap();
+
+        state.update(&encryption_key()).unwrap();
+
+        let known: Vec<_> = known_passwords
+            .to_vec()
+            .iter()
+            .map(|password| password.as_str().to_owned())
+            .collect();
+        assert_eq!(known, [test_data::PASSWORD]);
     }
 
     #[test]
@@ -518,7 +604,11 @@ mod tests {
                 Some(Password::new(test_data::PASSWORD))
             }
         };
-        let mut state = EncryptionState::new(Some(Arc::new(provider)), "Section.one".to_owned());
+        let mut state = EncryptionState::new(
+            Some(Arc::new(provider)),
+            KnownPasswords::default(),
+            "Section.one".to_owned(),
+        );
 
         for _ in 0..3 {
             state.update(&revision_manifest_list_start()).unwrap();

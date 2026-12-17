@@ -14,7 +14,7 @@ use crate::onenote::ink_recognition::InkRecognizedWord;
 use crate::onenote::notebook::Notebook;
 use crate::onenote::outline::OutlineTraversal;
 use crate::onenote::section::{LockedSection, Section, SectionEntry, SectionGroup};
-use crate::onestore::desktop::encryption::EncryptionState;
+use crate::onestore::desktop::encryption::{EncryptionState, KnownPasswords};
 use crate::onestore::desktop::file_structure::OneStoreHeader;
 use crate::onestore::desktop::one_store_file::RevisionStore;
 use crate::onestore::desktop::parse::Parse;
@@ -86,6 +86,8 @@ const MAX_NOTEBOOK_ENTRIES: usize = 10_000;
 struct NotebookTraversal {
     depth: u32,
     remaining_entries: usize,
+    /// Passwords that unlocked a section of the notebook.
+    known_passwords: KnownPasswords,
 }
 
 /// The OneNote file parser.
@@ -153,6 +155,7 @@ impl<FS: FileSystem> Parser<FS> {
     /// Use `provider` to get passwords for password-protected sections.
     ///
     /// The provider is asked only when a password-protected section is found.
+    /// In a notebook, passwords that unlocked earlier sections are tried first.
     /// Without a password, such a section fails to parse with
     /// [`ErrorKind::PasswordRequired`]; in a notebook it is returned as a
     /// [`SectionEntry::LockedSection`].
@@ -204,6 +207,7 @@ impl<FS: FileSystem> Parser<FS> {
         let mut traversal = NotebookTraversal {
             depth: 0,
             remaining_entries: MAX_NOTEBOOK_ENTRIES,
+            known_passwords: KnownPasswords::default(),
         };
 
         self.parse_notebook_nested(path, &mut traversal)
@@ -215,7 +219,8 @@ impl<FS: FileSystem> Parser<FS> {
         traversal: &mut NotebookTraversal,
     ) -> Result<Notebook> {
         let source = self.fs.open_file(path)?;
-        let store = parse_store_auto(source, self.encryption_state(path))?;
+        let encryption = self.encryption_state(path, &traversal.known_passwords);
+        let store = parse_store_auto(source, encryption)?;
 
         if store.get_type()? != OneStoreType::TableOfContents {
             return Err(ErrorKind::NotATocFile {
@@ -263,7 +268,7 @@ impl<FS: FileSystem> Parser<FS> {
                 self.parse_section_group(entry_ref, traversal)
                     .map(SectionEntry::SectionGroup)
             } else {
-                self.parse_section_entry(entry_ref)
+                self.parse_section_entry(entry_ref, &traversal.known_passwords)
             };
 
             match result {
@@ -299,7 +304,10 @@ impl<FS: FileSystem> Parser<FS> {
     /// section file.
     pub fn parse_section_buffer(self, data: &[u8], file_name: TypedPath) -> Result<Section> {
         let source: Arc<dyn FileSource> = Arc::new(BytesSource::new(Bytes::copy_from_slice(data)));
-        let store = parse_store_auto(source, self.encryption_state(file_name))?;
+        let store = parse_store_auto(
+            source,
+            self.encryption_state(file_name, &KnownPasswords::default()),
+        )?;
         let file_name = file_name.to_string_lossy().into_owned();
 
         if store.get_type()? != OneStoreType::Section {
@@ -340,8 +348,16 @@ impl<FS: FileSystem> Parser<FS> {
     /// The file is read on demand; mutating it while a parse is in
     /// progress, or while a derived attachment is alive, is unsupported.
     pub fn parse_section(&self, path: TypedPath) -> Result<Section> {
+        self.parse_section_with_passwords(path, &KnownPasswords::default())
+    }
+
+    fn parse_section_with_passwords(
+        &self,
+        path: TypedPath,
+        known_passwords: &KnownPasswords,
+    ) -> Result<Section> {
         let source = self.fs.open_file(path)?;
-        let store = parse_store_auto(source, self.encryption_state(path))?;
+        let store = parse_store_auto(source, self.encryption_state(path, known_passwords))?;
 
         if store.get_type()? != OneStoreType::Section {
             return Err(ErrorKind::NotASectionFile {
@@ -376,8 +392,12 @@ impl<FS: FileSystem> Parser<FS> {
 
     /// Parse a section of a notebook. A password-protected section that cannot
     /// be unlocked is returned as a [`LockedSection`].
-    fn parse_section_entry(&self, path: TypedPath) -> Result<SectionEntry> {
-        match self.parse_section(path) {
+    fn parse_section_entry(
+        &self,
+        path: TypedPath,
+        known_passwords: &KnownPasswords,
+    ) -> Result<SectionEntry> {
+        match self.parse_section_with_passwords(path, known_passwords) {
             Ok(section) => Ok(SectionEntry::Section(section)),
             Err(err)
                 if matches!(
@@ -397,8 +417,16 @@ impl<FS: FileSystem> Parser<FS> {
         }
     }
 
-    fn encryption_state(&self, path: TypedPath) -> EncryptionState {
-        EncryptionState::new(self.passwords.clone(), path.to_string_lossy().into_owned())
+    fn encryption_state(
+        &self,
+        path: TypedPath,
+        known_passwords: &KnownPasswords,
+    ) -> EncryptionState {
+        EncryptionState::new(
+            self.passwords.clone(),
+            known_passwords.clone(),
+            path.to_string_lossy().into_owned(),
+        )
     }
 
     fn parse_section_group(

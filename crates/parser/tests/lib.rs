@@ -230,6 +230,37 @@ fn password_provider_is_asked_again_after_incorrect_password() {
 }
 
 #[test]
+fn notebook_asks_once_for_sections_with_the_same_password() {
+    // A notebook whose two protected sections are copies of the same section.
+    let dir = std::env::temp_dir().join(format!("onenote-same-password-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toc = dir.join("Open Notebook.onetoc2");
+    std::fs::copy(ENCRYPTED_NOTEBOOK, &toc).unwrap();
+    std::fs::copy(ENCRYPTED_SECTION, dir.join("Encrypted.one")).unwrap();
+    std::fs::copy(ENCRYPTED_SECTION, dir.join("Enc2.one")).unwrap();
+    let calls = Arc::new(AtomicU32::new(0));
+    let parser = Parser::new().with_password_provider({
+        let calls = calls.clone();
+        move |_: &PasswordRequest<'_>| {
+            // Only the first request is answered.
+            (calls.fetch_add(1, Ordering::SeqCst) == 0).then(|| Password::new("password"))
+        }
+    });
+
+    let notebook = parser.parse_notebook(tp(toc.to_str().unwrap())).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(notebook.entries().len(), 2);
+    assert!(
+        notebook
+            .entries()
+            .iter()
+            .all(|entry| matches!(entry, SectionEntry::Section(_)))
+    );
+}
+
+#[test]
 fn notebook_returns_locked_sections_without_password() {
     let notebook = Parser::new()
         .parse_notebook(tp(ENCRYPTED_NOTEBOOK))
