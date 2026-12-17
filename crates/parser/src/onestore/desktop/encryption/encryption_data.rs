@@ -15,6 +15,15 @@ const ENCRYPTION_DATA_FOOTER: u64 = 0x2649_294F_8E19_8B3C;
 const NS_ENCRYPTION: &str = "http://schemas.microsoft.com/office/2006/encryption";
 const NS_PASSWORD: &str = "http://schemas.microsoft.com/office/2006/keyEncryptor/password";
 
+/// The highest `spinCount` that [\[MS-OFFCRYPTO\] 2.3.4.10] allows. OneNote
+/// writes 100000.
+///
+/// The spin count is the number of hash iterations of a key derivation, so an
+/// unchecked value would let a crafted file keep the parser busy for minutes.
+///
+/// [\[MS-OFFCRYPTO\] 2.3.4.10]: https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-offcrypto/87020a34-e73f-4139-99bc-bbdf6cf6fa55
+const MAX_SPIN_COUNT: u32 = 10_000_000;
+
 /// The encryption data an `ObjectDataEncryptionKeyV2FNDX` node points to.
 ///
 /// [\[MS-ONESTORE\] 2.5.19] treats this structure as opaque. Files written by
@@ -186,6 +195,14 @@ impl AgileEncryptionInfo {
             }
         };
 
+        let spin_count: u32 = number(encrypted_key, "spinCount")?;
+        if spin_count > MAX_SPIN_COUNT {
+            return Err(unsupported(
+                format!("spin count {spin_count} is higher than {MAX_SPIN_COUNT}").into(),
+            )
+            .into());
+        }
+
         Ok(Self {
             key_data: KeyData {
                 key_bits: number(key_data, "keyBits")?,
@@ -193,7 +210,7 @@ impl AgileEncryptionInfo {
                 salt: base64(key_data, "saltValue")?,
             },
             password_key: PasswordKeyEncryptor {
-                spin_count: number(encrypted_key, "spinCount")?,
+                spin_count,
                 key_bits: number(encrypted_key, "keyBits")?,
                 hash_algorithm: hash_algorithm(encrypted_key)?,
                 salt: base64(encrypted_key, "saltValue")?,
@@ -321,6 +338,25 @@ mod tests {
             ErrorKind::UnsupportedEncryption { .. }
         ));
         assert!(err.to_string().contains("hash algorithm SHA1"));
+    }
+
+    #[test]
+    fn rejects_spin_count_above_the_limit() {
+        let parse = |spin_count: &str| {
+            let xml = test_data::ENCRYPTION_INFO_XML.replace(
+                r#"spinCount="1000""#,
+                &format!(r#"spinCount="{spin_count}""#),
+            );
+            AgileEncryptionInfo::parse(&test_data::encryption_info_with_xml(&xml), "Section.one")
+        };
+
+        assert!(parse("10000000").is_ok());
+        let err = parse("10000001").unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            ErrorKind::UnsupportedEncryption { .. }
+        ));
+        assert!(err.to_string().contains("spin count 10000001"));
     }
 
     #[test]
