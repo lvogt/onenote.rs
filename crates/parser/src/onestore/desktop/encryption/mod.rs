@@ -15,7 +15,7 @@
 pub(crate) mod encryption_data;
 pub(crate) mod object_key;
 
-use crate::encryption::{Password, PasswordProvider, PasswordRequest};
+use crate::encryption::{PasswordProvider, PasswordRequest};
 use crate::errors::{ErrorKind, Result};
 use crate::onestore::desktop::file_node::FileNodeData;
 use bytes::Bytes;
@@ -32,12 +32,10 @@ pub(crate) struct EncryptionState {
     provider: Option<Arc<dyn PasswordProvider>>,
     file: String,
 
-    /// The last password that unlocked a key.
-    password: Option<Password>,
-    /// Keys that were already unlocked, by `EncryptionInfo`. A section stores
-    /// one copy of the same `EncryptionInfo` per revision, and deriving a key
-    /// is deliberately slow.
-    keys: Vec<(Bytes, ObjectKey)>,
+    /// The key of the section and the `EncryptionInfo` it was unlocked from.
+    /// A section stores one copy of the same `EncryptionInfo` per revision, and
+    /// deriving a key is deliberately slow.
+    section_key: Option<(Bytes, ObjectKey)>,
 
     /// The key declared in the current revision manifest list.
     space_key: Option<ObjectKey>,
@@ -82,25 +80,17 @@ impl EncryptionState {
     /// The key for the files in the file data store, or `None` if the section
     /// is not password-protected.
     ///
-    /// The files are not tied to an object space, so the section must use one
-    /// data key for all of them. OneNote stores the same `EncryptionInfo` in
-    /// every object space.
+    /// The files are not tied to an object space, but a section has only one
+    /// data key, see [`EncryptionState::unlock`].
     pub(crate) fn file_data_key(&self) -> Result<Option<ObjectKey>> {
         if !self.encrypted {
             return Ok(None);
         }
 
-        let mut keys = self.keys.iter().map(|(_, key)| key);
-        let key = keys
-            .next()
+        let (_, key) = self
+            .section_key
+            .as_ref()
             .ok_or_else(|| onestore_parse_error!("Encrypted section without an encryption key"))?;
-        if keys.any(|other| other != key) {
-            return Err(ErrorKind::UnsupportedEncryption {
-                file: self.file.clone(),
-                reason: "the section uses more than one data key".into(),
-            }
-            .into());
-        }
 
         Ok(Some(key.clone()))
     }
@@ -146,29 +136,33 @@ impl EncryptionState {
         Ok(())
     }
 
+    /// Returns the key of the section, unlocking it if this is the first
+    /// `EncryptionInfo`.
+    ///
+    /// A section has only one `EncryptionInfo`: when its password is changed,
+    /// OneNote writes a new file with a new data key and without the old
+    /// revisions. Others are refused, so that a crafted section can't make the
+    /// parser derive keys over and over.
     fn unlock(&mut self, data: &EncryptionData) -> Result<ObjectKey> {
-        if let Some((_, key)) = self
-            .keys
-            .iter()
-            .find(|(info, _)| *info == data.encryption_info)
-        {
+        if let Some((info, key)) = &self.section_key {
+            if *info != data.encryption_info {
+                return Err(ErrorKind::UnsupportedEncryption {
+                    file: self.file.clone(),
+                    reason: "the section uses more than one encryption key".into(),
+                }
+                .into());
+            }
             return Ok(key.clone());
         }
 
         let info = AgileEncryptionInfo::parse(&data.encryption_info, &self.file)?;
         let key = self.derive_key(&info)?;
-        self.keys.push((data.encryption_info.clone(), key.clone()));
+        self.section_key = Some((data.encryption_info.clone(), key.clone()));
 
         Ok(key)
     }
 
-    fn derive_key(&mut self, info: &AgileEncryptionInfo) -> Result<ObjectKey> {
-        if let Some(password) = &self.password {
-            if let Some(key) = ObjectKey::derive(info, password)? {
-                return Ok(key);
-            }
-        }
-
+    fn derive_key(&self, info: &AgileEncryptionInfo) -> Result<ObjectKey> {
         let mut attempt = 0;
         loop {
             let request = PasswordRequest {
@@ -186,7 +180,6 @@ impl EncryptionState {
             };
 
             if let Some(key) = ObjectKey::derive(info, &password)? {
-                self.password = Some(password);
                 return Ok(key);
             }
             attempt = attempt.saturating_add(1);
@@ -344,13 +337,13 @@ pub(crate) mod test_data {
 #[cfg(test)]
 mod tests {
     use super::EncryptionState;
-    use super::encryption_data::AgileEncryptionInfo;
-    use super::object_key::ObjectKey;
+    use super::encryption_data::EncryptionData;
     use super::test_data::{self, encryption_key, revision_start};
     use crate::encryption::{FixedPassword, Password, PasswordRequest};
     use crate::errors::ErrorKind;
     use crate::onestore::desktop::file_node::FileNodeData;
     use crate::onestore::desktop::file_node::revision_manifest::RevisionManifestListStartFND;
+    use crate::onestore::desktop::file_node::shared::ObjectDataEncryptionKeyV2FNDX;
     use crate::onestore::desktop::parse::Parse;
     use crate::reader::Reader;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -406,21 +399,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_file_data_in_section_with_several_keys() {
+    fn rejects_section_with_several_encryption_infos() {
         let mut state = test_data::encrypted_revision();
-        let info =
-            AgileEncryptionInfo::parse(&test_data::encryption_info(), "Section.one").unwrap();
-        state.keys.push((
-            bytes::Bytes::from_static(b"other encryption info"),
-            ObjectKey::new(&[0; 32], &info.key_data),
-        ));
+        let xml = format!("{} ", test_data::ENCRYPTION_INFO_XML);
+        let other_key =
+            FileNodeData::ObjectDataEncryptionKeyV2FNDX(ObjectDataEncryptionKeyV2FNDX {
+                data: EncryptionData {
+                    encryption_info: test_data::encryption_info_with_xml(&xml).into(),
+                },
+            });
 
-        let err = state.file_data_key().unwrap_err();
+        let err = state.update(&other_key).unwrap_err();
 
         assert!(matches!(
             err.kind(),
             ErrorKind::UnsupportedEncryption { .. }
         ));
+        assert!(err.to_string().contains("more than one encryption key"));
     }
 
     #[test]
