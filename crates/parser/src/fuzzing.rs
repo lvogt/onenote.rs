@@ -14,7 +14,7 @@
 //! the fuzzer starts from seeds: the test samples, converted into this input
 //! format by `seed::encode`. Write them to the fuzz corpus with
 //! `cargo test -p onenote_parser --lib fuzzing::tests::write_seed_corpus -- --ignored`,
-//! which also seeds the `section` and `notebook` targets with the raw samples.
+//! which also seeds the other targets with the raw samples.
 //!
 //! Only compiled for fuzzing (`--cfg fuzzing`, which `cargo fuzz` sets) and
 //! for tests.
@@ -1159,11 +1159,13 @@ pub(crate) mod seed {
 #[cfg(test)]
 mod tests {
     use super::{FuzzStore, Input, ReferenceLocation, mutate_reference, parse_object_graph, seed};
+    use crate::Parser;
     use crate::onenote::notebook::parse_toc;
     use crate::onenote::section::{Section, parse_section};
     use crate::onenote::with_store;
     use crate::onestore::OneStore;
     use std::path::{Path, PathBuf};
+    use typed_path::TypedPath;
 
     fn samples() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples")
@@ -1305,10 +1307,33 @@ mod tests {
     /// samples would make every run work on inputs that size.
     const MAX_RAW_SEED_LEN: usize = 1 << 20;
 
+    /// The samples that seed the `encrypted_section` target.
+    ///
+    /// These are the samples in `encrypted`, locked with the password that the
+    /// target supplies and a spin count of 1. With the spin count that OneNote
+    /// writes, fuzzing would spend its time on deriving keys.
+    const ENCRYPTED_SEEDS: &str = "encrypted-fuzz";
+
+    #[test]
+    fn encrypted_seeds_are_unlocked_by_the_fuzz_password() {
+        for name in ["Encrypted.one", "Enc2.one"] {
+            let data = std::fs::read(samples().join(ENCRYPTED_SEEDS).join(name)).unwrap();
+
+            let section = Parser::new()
+                .with_password("password")
+                .parse_section_buffer(&data, TypedPath::derive("fuzz.one"))
+                .unwrap();
+
+            assert!(section.is_encrypted(), "{name}");
+            assert!(!section.page_series().is_empty(), "{name}");
+        }
+    }
+
     /// Write the samples as seeds to `fuzz/corpus/<target>`:
     ///
     /// - `section`: every `.one` sample up to [`MAX_RAW_SEED_LEN`], the
     ///   malformed ones included, as is.
+    /// - `encrypted_section`: the [`ENCRYPTED_SEEDS`], as is.
     /// - `notebook`: every `.onetoc2` sample, as is.
     /// - `object_graph`: every sample that parses, converted by `seed::encode`.
     #[test]
@@ -1320,8 +1345,9 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             dir
         };
-        let (section, notebook, object_graph) = (
+        let (section, encrypted_section, notebook, object_graph) = (
             corpus("section"),
+            corpus("encrypted_section"),
             corpus("notebook"),
             corpus("object_graph"),
         );
@@ -1337,7 +1363,9 @@ mod tests {
                 // Not `Path::extension`: several samples are named just
                 // `.onetoc2`, which it reads as a file without an extension.
                 let file_name = path.file_name().unwrap().to_string_lossy();
-                let raw_target = if file_name.ends_with(".one") {
+                let raw_target = if dir.ends_with(ENCRYPTED_SEEDS) {
+                    &encrypted_section
+                } else if file_name.ends_with(".one") {
                     &section
                 } else if file_name.ends_with(".onetoc2") {
                     &notebook

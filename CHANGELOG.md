@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OneDrive downloads (FSSHTTP packaging) are not supported yet.
 - `Section::is_encrypted()` tells whether a section is password protected.
 - `Error::kind()` exposes the kind of a parsing error.
+- The `encrypted_section` fuzz target mutates password-protected sections.
 
 ### Changed
 

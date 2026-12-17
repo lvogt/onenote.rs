@@ -24,6 +24,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "encrypted_section"
+path = "fuzz_targets/encrypted_section.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "notebook"
 path = "fuzz_targets/notebook.rs"
 test = false

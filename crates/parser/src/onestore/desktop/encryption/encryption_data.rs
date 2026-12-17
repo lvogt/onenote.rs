@@ -20,9 +20,10 @@ const NS_PASSWORD: &str = "http://schemas.microsoft.com/office/2006/keyEncryptor
 ///
 /// The spin count is the number of hash iterations of a key derivation, so an
 /// unchecked value would let a crafted file keep the parser busy for minutes.
+/// Fuzzing uses a low limit, so that it doesn't spend its time on hashing.
 ///
 /// [\[MS-OFFCRYPTO\] 2.3.4.10]: https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-offcrypto/87020a34-e73f-4139-99bc-bbdf6cf6fa55
-const MAX_SPIN_COUNT: u32 = 10_000_000;
+const MAX_SPIN_COUNT: u32 = if cfg!(fuzzing) { 1_000 } else { 10_000_000 };
 
 /// The encryption data an `ObjectDataEncryptionKeyV2FNDX` node points to.
 ///
