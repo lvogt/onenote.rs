@@ -1,4 +1,5 @@
 use crate::errors::{Error, Result};
+use crate::onestore::desktop::encryption::file_data::decrypt_file_data;
 use crate::onestore::desktop::encryption::object_key::ObjectKey;
 use crate::onestore::desktop::file_node::FileNodeData;
 use crate::onestore::desktop::file_node::shared::FileData;
@@ -6,7 +7,6 @@ use crate::onestore::desktop::file_node::shared::FileDataStoreListReferenceFND;
 use crate::onestore::desktop::file_structure::FileNodeDataIterator;
 use crate::onestore::shared::file_blob::FileBlob;
 use crate::shared::guid::Guid;
-use std::io::Read;
 
 /// See [MS-ONESTORE 2.5.21](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-onestore/2701cc42-3601-49f9-a3ba-7c40cd8a2be9)
 #[derive(Debug, Clone)]
@@ -14,7 +14,7 @@ pub(crate) struct FileDataStore {
     pub(crate) files: Vec<File>,
 
     /// The key of a password-protected section. Its files are decrypted when
-    /// they are looked up.
+    /// they are read.
     pub(crate) key: Option<ObjectKey>,
 }
 
@@ -65,14 +65,11 @@ impl FileDataStore {
                 parser_error!(ResolutionFailed, "File not found with ID {}", id).into()
             })?;
 
-        let data = file.file_data.0.clone();
-        let Some(key) = &self.key else {
-            return Ok(data);
-        };
-
-        let mut ciphertext = Vec::with_capacity(data.size() as usize);
-        data.read().read_to_end(&mut ciphertext)?;
-        Ok(FileBlob::from_bytes(key.decrypt_file_data(&ciphertext)?))
+        let data = &file.file_data.0;
+        match &self.key {
+            Some(key) => decrypt_file_data(key, data),
+            None => Ok(data.clone()),
+        }
     }
 }
 

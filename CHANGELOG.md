@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   password is supplied with `Parser::with_password_provider` or
   `Parser::with_password`. The provider is asked only for protected sections
   and again after an incorrect password. Text, images and attachments are
-  decrypted. Only the AES agile encryption that
-  OneNote desktop writes is supported; other schemes fail with
+  decrypted; attachments only while they are read. Only the AES agile
+  encryption that OneNote desktop writes is supported; other schemes fail with
   `ErrorKind::UnsupportedEncryption`. Protected sections in OneDrive downloads
   (FSSHTTP packaging) are not supported yet.
 - `Section::is_encrypted()` tells whether a section is password protected.

@@ -47,8 +47,8 @@ impl FileBlob {
         }
     }
 
-    /// Construct a `FileBlob` from a stand-alone [`Bytes`] buffer (e.g.
-    /// file data that was decrypted rather than pulled from a file).
+    /// Construct a `FileBlob` from a stand-alone [`Bytes`] buffer.
+    #[cfg(test)]
     pub(crate) fn from_bytes(bytes: Bytes) -> Self {
         let size = bytes.len() as u64;
         Self::from_source(Arc::new(BytesSource::new(bytes)), 0, size)
@@ -113,6 +113,26 @@ impl FileBlob {
             offset: self.offset,
             end,
         })
+    }
+
+    /// Read the bytes in `start..end`, relative to the start of the blob.
+    ///
+    /// Fails with an I/O error if the range lies outside the blob.
+    pub(crate) fn read_range(&self, start: u64, end: u64) -> std::io::Result<Bytes> {
+        let eof = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        let len = end
+            .checked_sub(start)
+            .filter(|_| end <= self.size)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or_else(eof)?;
+        let offset = self.offset.checked_add(start).ok_or_else(eof)?;
+
+        let bytes = self.source.read_at(offset, len)?;
+        if bytes.len() == len {
+            Ok(bytes)
+        } else {
+            Err(eof())
+        }
     }
 }
 

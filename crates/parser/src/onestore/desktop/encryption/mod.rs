@@ -13,6 +13,7 @@
 //! [\[MS-OFFCRYPTO\] 2.3.4.10]: https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-offcrypto/87020a34-e73f-4139-99bc-bbdf6cf6fa55
 
 pub(crate) mod encryption_data;
+pub(crate) mod file_data;
 pub(crate) mod object_key;
 
 use crate::encryption::{PasswordProvider, PasswordRequest};

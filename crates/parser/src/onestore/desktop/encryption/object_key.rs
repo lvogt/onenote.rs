@@ -19,14 +19,15 @@ const BLOCK_KEY_VERIFIER_HASH_INPUT: [u8; 8] = [0xfe, 0xa7, 0xd2, 0x76, 0x3b, 0x
 const BLOCK_KEY_VERIFIER_HASH_VALUE: [u8; 8] = [0xd7, 0xaa, 0x0f, 0x6d, 0x30, 0x61, 0x34, 0x4e];
 const BLOCK_KEY_ENCRYPTED_KEY_VALUE: [u8; 8] = [0x14, 0x6e, 0x0b, 0xe7, 0xab, 0xac, 0xd0, 0xd6];
 
-const AES_BLOCK_SIZE: usize = 16;
+pub(super) const AES_BLOCK_SIZE: usize = 16;
 
 /// The data key that decrypts the objects and files of a password-protected
 /// section.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ObjectKey {
     key: Zeroizing<Vec<u8>>,
-    /// The IV of file data, see [`ObjectKey::decrypt_file_data`].
+    /// The IV of file data, see
+    /// [`decrypt_file_data`](super::file_data::decrypt_file_data).
     file_data_iv: Vec<u8>,
 }
 
@@ -140,35 +141,17 @@ impl ObjectKey {
         Ok(Bytes::from(decrypted))
     }
 
-    /// Decrypts a file from the file data store, such as an image or an
-    /// attachment.
+    /// Decrypts consecutive blocks of a file from the file data store, see
+    /// [`decrypt_file_data`](super::file_data::decrypt_file_data).
     ///
-    /// The file data is encrypted as one AES-CBC chain. The IV is derived from
-    /// the `keyData` salt like the IV of the first segment of an agile
-    /// `EncryptedPackage` (see \[MS-OFFCRYPTO\] 2.3.4.15), but unlike there,
-    /// the data is not split into segments. The plaintext is the `u64` size of
-    /// the file, the file and padding.
-    pub(crate) fn decrypt_file_data(&self, data: &[u8]) -> Result<Bytes> {
-        let mut plaintext = aes_cbc_decrypt(&self.key, &self.file_data_iv, data)?;
-        let size = plaintext
-            .get(..8)
-            .and_then(|size| size.try_into().ok())
-            .map(u64::from_le_bytes)
-            .ok_or_else(|| onestore_parse_error!("Encrypted file data is too short"))?;
-        let end = usize::try_from(size)
-            .ok()
-            .and_then(|size| size.checked_add(8))
-            .filter(|&end| end <= plaintext.len())
-            .ok_or_else(|| {
-                onestore_parse_error!(
-                    "Encrypted file data of {} bytes declares a size of {} bytes",
-                    data.len(),
-                    size
-                )
-            })?;
-
-        plaintext.truncate(end);
-        Ok(Bytes::from(plaintext).slice(8..))
+    /// `previous` is the ciphertext block before `blocks`, or `None` at the
+    /// start of the file.
+    pub(super) fn decrypt_file_blocks(
+        &self,
+        previous: Option<&[u8]>,
+        blocks: &[u8],
+    ) -> Result<Vec<u8>> {
+        aes_cbc_decrypt(&self.key, previous.unwrap_or(&self.file_data_iv), blocks)
     }
 }
 
@@ -347,46 +330,5 @@ mod tests {
         let err = key.decrypt_object(Bytes::from(object)).unwrap_err();
 
         assert!(err.to_string().contains("padding is too long"));
-    }
-
-    #[test]
-    fn decrypts_file_data() {
-        let key = test_data::object_key();
-        let data = [
-            0xb7, 0xac, 0xfe, 0x51, 0xf9, 0x4b, 0x37, 0x18, // ciphertext
-            0x47, 0x6e, 0xc3, 0xd6, 0x2d, 0x4e, 0x83, 0xcc, //
-            0xa4, 0xd7, 0x28, 0xd6, 0x20, 0x46, 0xb9, 0x2d, //
-            0x4f, 0x0b, 0x4b, 0x7f, 0x6e, 0x15, 0x4e, 0x6b, //
-        ];
-
-        let file = key.decrypt_file_data(&data).unwrap();
-
-        assert_eq!(file.as_ref(), b"Sample attachment");
-    }
-
-    #[test]
-    fn decrypts_empty_file_data() {
-        let key = test_data::object_key();
-        let data = test_data::encrypt_file_data(&[
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // size
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // padding
-        ]);
-
-        let file = key.decrypt_file_data(&data).unwrap();
-
-        assert!(file.is_empty());
-    }
-
-    #[test]
-    fn rejects_file_data_size_larger_than_the_data() {
-        let key = test_data::object_key();
-        let data = test_data::encrypt_file_data(&[
-            0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // size
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // data
-        ]);
-
-        let err = key.decrypt_file_data(&data).unwrap_err();
-
-        assert!(err.to_string().contains("declares a size of 9 bytes"));
     }
 }
